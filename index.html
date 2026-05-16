@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,viewport-fit=cover"/>
+<title>マイ車両整備記録</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.development.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.development.js"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f0f9ff}
+input:focus,select:focus,textarea:focus{border-color:#38bdf8!important;box-shadow:0 0 0 3px rgba(14,165,233,.18)!important;outline:none}
+@keyframes fadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:#bae6fd;border-radius:4px}
+button{font-family:inherit}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+"use strict";
+const {createElement:h,useState,useEffect,useRef,useCallback,Fragment} = React;
+
+// ── Palette & Constants ───────────────────────────────────────────────────────
+const C = {
+  sky50:"#f0f9ff",sky100:"#e0f2fe",sky200:"#bae6fd",sky300:"#7dd3fc",
+  sky400:"#38bdf8",sky500:"#0ea5e9",sky600:"#0284c7",sky700:"#0369a1",
+  white:"#ffffff",
+  sl100:"#f1f5f9",sl200:"#e2e8f0",sl300:"#cbd5e1",sl400:"#94a3b8",
+  sl500:"#64748b",sl600:"#475569",sl700:"#334155",sl800:"#1e293b",
+  em50:"#ecfdf5",em100:"#d1fae5",em500:"#10b981",em600:"#059669",em700:"#047857",
+  red50:"#fef2f2",red400:"#f87171",red500:"#ef4444",red600:"#dc2626",
+  vio600:"#7c3aed",vio700:"#6d28d9",
+  am50:"#fffbeb",am600:"#d97706",am700:"#b45309",
+};
+
+const CAR_MAKERS  = ["トヨタ","ホンダ","日産","マツダ","スバル","三菱","スズキ","ダイハツ","レクサス","BMW","Mercedes-Benz","Audi","Volkswagen","その他"];
+const BIKE_MAKERS = ["Honda","Yamaha","Suzuki","Kawasaki","Ducati","BMW","Harley-Davidson","KTM","Triumph","Royal Enfield","その他"];
+const MC_CAR  = ["エンジンオイル","タイヤ交換","ブレーキ","バッテリー","冷却水","エアフィルター","スパークプラグ","ベルト類","車検","12ヶ月点検","洗車・コーティング","その他整備"];
+const MC_BIKE = ["エンジンオイル","タイヤ交換","ブレーキパッド","バッテリー","チェーン清掃・調整","エアフィルター","スパークプラグ","冷却水","車検","12ヶ月点検","洗車・コーティング","その他整備"];
+const CC_LIST = ["エクステリア","インテリア","オーディオ・ナビ","ホイール","サスペンション","エンジン","エアロパーツ","ライティング","ドライブレコーダー","その他カスタム"];
+
+const todayStr = () => new Date().toISOString().split("T")[0];
+const fmtD     = d  => d  ? d.replace(/-/g,"/") : "";
+const fmtMY    = ym => { if(!ym) return ""; const [y,m]=ym.split("-"); return y+"年"+parseInt(m)+"月"; };
+const fmtTime  = ts => { if(!ts) return "—"; const d=new Date(ts); return d.toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}); };
+const uid      = () => Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const load     = k  => { try{const v=localStorage.getItem(k);return v?JSON.parse(v):null;}catch{return null;} };
+const saveLS   = (k,v) => { try{localStorage.setItem(k,JSON.stringify(v));return true;}catch{return false;} };
+
+// ── Google Drive Sync ────────────────────────────────────────────────────────
+const DRIVE_KEYS = {clientId:"drive_client_id",token:"drive_token",fileId:"drive_file_id",lastSync:"drive_last_sync"};
+const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/userinfo.email";
+const DRIVE_FILE  = "maint_backup.json";
+
+function getStoredToken(){
+  const t=load(DRIVE_KEYS.token);
+  if(t&&t.expires_at&&Date.now()<t.expires_at) return t;
+  return null;
+}
+
+function ensureGSI(){
+  return new Promise((resolve,reject)=>{
+    if(window.google&&window.google.accounts&&window.google.accounts.oauth2) return resolve();
+    let tries=0;
+    const t=setInterval(()=>{
+      if(window.google&&window.google.accounts&&window.google.accounts.oauth2){clearInterval(t);resolve();}
+      else if(++tries>80){clearInterval(t);reject(new Error("Google認証ライブラリの読み込みに失敗しました"));}
+    },100);
+  });
+}
+
+function driveRequestToken(clientId){
+  return new Promise(async(resolve,reject)=>{
+    try{ await ensureGSI(); }catch(e){ return reject(e); }
+    try{
+      const client = google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPE,
+        callback: (resp)=>{
+          if(resp.error) return reject(new Error(resp.error_description||resp.error));
+          resolve(resp);
+        },
+        error_callback: (err)=>reject(new Error(err.message||"認証エラー")),
+      });
+      client.requestAccessToken({prompt:""});
+    }catch(e){ reject(e); }
+  });
+}
+
+async function driveGetEmail(token){
+  try{
+    const r=await fetch("https://www.googleapis.com/oauth2/v3/userinfo",{headers:{Authorization:"Bearer "+token}});
+    if(!r.ok) return null;
+    const d=await r.json();
+    return d.email||null;
+  }catch{return null;}
+}
+
+async function driveFindFile(token){
+  const q=encodeURIComponent("name='"+DRIVE_FILE+"' and trashed=false");
+  const r=await fetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q="+q+"&fields=files(id,name,modifiedTime)",{headers:{Authorization:"Bearer "+token}});
+  if(!r.ok) throw new Error("Drive find failed: "+r.status);
+  const d=await r.json();
+  return (d.files&&d.files[0])||null;
+}
+
+async function driveDownload(token,fileId){
+  const r=await fetch("https://www.googleapis.com/drive/v3/files/"+fileId+"?alt=media",{headers:{Authorization:"Bearer "+token}});
+  if(!r.ok) throw new Error("Drive download failed: "+r.status);
+  return r.json();
+}
+
+async function driveUpload(token,fileId,content){
+  const body=JSON.stringify(content);
+  if(fileId){
+    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+fileId+"?uploadType=media",{
+      method:"PATCH",
+      headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+      body
+    });
+    if(!r.ok) throw new Error("Drive update failed: "+r.status);
+    return r.json();
+  } else {
+    const boundary="bd_"+Date.now();
+    const meta={name:DRIVE_FILE,parents:["appDataFolder"]};
+    const multipart=
+      "--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+
+      JSON.stringify(meta)+"\r\n--"+boundary+"\r\nContent-Type: application/json\r\n\r\n"+
+      body+"\r\n--"+boundary+"--";
+    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime",{
+      method:"POST",
+      headers:{Authorization:"Bearer "+token,"Content-Type":"multipart/related; boundary="+boundary},
+      body:multipart
+    });
+    if(!r.ok) throw new Error("Drive create failed: "+r.status);
+    return r.json();
+  }
+}
+
+// ── Photo compression ─────────────────────────────────────────────────────────
+function compressPhoto(file,cb){
+  const reader=new FileReader();
+  reader.onload=ev=>{
+    const img=new Image();
+    img.onload=()=>{
+      const canvas=document.createElement("canvas"),MAX=1200;
+      let w=img.width,hh=img.height;
+      if(w>MAX){hh=Math.round(hh*MAX/w);w=MAX;} if(hh>MAX){w=Math.round(w*MAX/hh);hh=MAX;}
+      canvas.width=w; canvas.height=hh;
+      canvas.getContext("2d").drawImage(img,0,0,w,hh);
+      cb(canvas.toDataURL("image/jpeg",.78));
+    };
+    img.src=ev.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+// ── Style tokens ──────────────────────────────────────────────────────────────
+const INP  = {width:"100%",fontSize:"14px",padding:"10px 14px",borderRadius:"10px",border:"1.5px solid "+C.sky200,background:C.white,color:C.sl800,boxSizing:"border-box",outline:"none",fontFamily:"inherit"};
+const CARD = {background:C.white,borderRadius:"16px",padding:"16px",marginBottom:"12px",boxShadow:"0 1px 4px rgba(14,165,233,.10),0 0 0 1px rgba(14,165,233,.06)"};
+const SH   = {margin:"0 0 12px",fontWeight:700,fontSize:"11px",color:C.sky600,textTransform:"uppercase",letterSpacing:".9px"};
+
+// ── Shared UI components ──────────────────────────────────────────────────────
+function Lbl({t,req}){
+  return h("label",{style:{fontSize:"12px",fontWeight:700,color:C.sky700,display:"block",marginBottom:"6px",letterSpacing:".3px"}},
+    t, req&&h("span",{style:{color:C.red500,marginLeft:"2px"}},"*"));
+}
+function F({label,req,children,mb=14}){return h("div",{style:{marginBottom:mb+"px"}},h(Lbl,{t:label,req}),children);}
+function Sel({value,onChange,children}){
+  return h("div",{style:{position:"relative"}},
+    h("select",{value,onChange,style:{...INP,appearance:"none",WebkitAppearance:"none",paddingRight:"36px"}},children),
+    h("svg",{style:{position:"absolute",right:"12px",top:"50%",transform:"translateY(-50%)",pointerEvents:"none"},width:14,height:14,viewBox:"0 0 24 24",fill:"none",stroke:C.sky400,strokeWidth:"2.5"},h("path",{d:"M6 9l6 6 6-6"}))
+  );
+}
+function NumInput({value,onChange,placeholder,prefix,suffix}){
+  const display=value?parseInt(value).toLocaleString("ja-JP"):"";
+  return h("div",{style:{position:"relative"}},
+    prefix&&h("span",{style:{position:"absolute",left:"13px",top:"50%",transform:"translateY(-50%)",color:C.sl400,fontSize:"14px",pointerEvents:"none",zIndex:1}},prefix),
+    h("input",{type:"text",inputMode:"numeric",value:display,placeholder,onChange:e=>onChange(e.target.value.replace(/[^\d]/g,"")),style:{...INP,paddingLeft:prefix?"28px":"14px",paddingRight:suffix?"38px":"14px"}}),
+    suffix&&h("span",{style:{position:"absolute",right:"13px",top:"50%",transform:"translateY(-50%)",color:C.sl400,fontSize:"12px",pointerEvents:"none"}},suffix)
+  );
+}
+function SegCtrl({opts,val,set}){
+  return h("div",{style:{display:"flex",background:C.sky100,borderRadius:"12px",padding:"4px",gap:"4px"}},
+    opts.map(({k,l})=>h("button",{key:k,onClick:()=>set(k),style:{flex:1,padding:"9px 6px",border:"none",borderRadius:"9px",cursor:"pointer",fontSize:"13px",fontWeight:600,transition:"all .2s",background:val===k?C.white:"transparent",color:val===k?C.sky700:C.sky400,boxShadow:val===k?"0 1px 4px rgba(14,165,233,.15)":"none"}},l)));
+}
+function Toggle({opts,val,set}){
+  return h("div",{style:{display:"flex",gap:"8px"}},
+    opts.map(({k,l,icon})=>h("button",{key:k,onClick:()=>set(k),style:{flex:1,padding:"10px 8px",borderRadius:"10px",cursor:"pointer",fontSize:"13px",fontWeight:600,border:"1.5px solid "+(val===k?C.sky500:C.sky200),background:val===k?C.sky500:C.white,color:val===k?C.white:C.sl600,transition:"all .15s",display:"flex",alignItems:"center",justifyContent:"center",gap:"6px"}},icon,l)));
+}
+function AppBar({title,back,onBack,right}){
+  return h("div",{style:{background:"linear-gradient(135deg,"+C.sky500+" 0%,"+C.sky700+" 100%)",padding:"14px 16px",display:"flex",alignItems:"center",gap:"10px",boxShadow:"0 2px 12px rgba(2,132,199,.35)"}},
+    back&&h("button",{onClick:onBack,style:{border:"none",background:"rgba(255,255,255,.2)",cursor:"pointer",borderRadius:"8px",padding:"6px 12px",color:C.white,display:"flex",alignItems:"center",gap:"4px",fontSize:"13px",fontWeight:600,whiteSpace:"nowrap"}},
+      h("svg",{width:15,height:15,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2.5"},h("path",{d:"M15 18l-6-6 6-6"})),"戻る"),
+    h("p",{style:{flex:1,margin:0,fontSize:"17px",fontWeight:800,color:C.white,letterSpacing:"-.3px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},title),
+    right
+  );
+}
+function Btn({children,onClick,disabled,variant="primary",mb=10}){
+  const S={
+    primary:{bg:C.sky500,cl:C.white,bd:"none",sh:"0 2px 10px rgba(14,165,233,.32)"},
+    secondary:{bg:"transparent",cl:C.sl500,bd:"1.5px solid "+C.sl300,sh:"none"},
+    danger:{bg:C.red50,cl:C.red500,bd:"1.5px solid "+C.red400,sh:"none"},
+    google:{bg:C.white,cl:C.sl700,bd:"1.5px solid "+C.sl300,sh:"0 1px 3px rgba(0,0,0,.08)"},
+  };
+  const s=disabled?{bg:C.sl200,cl:C.sl400,bd:"none",sh:"none"}:(S[variant]||S.primary);
+  return h("button",{onClick,disabled,style:{width:"100%",padding:"13px",borderRadius:"12px",background:s.bg,color:s.cl,border:s.bd,fontSize:"15px",fontWeight:700,cursor:disabled?"default":"pointer",marginBottom:mb+"px",boxShadow:s.sh,display:"flex",alignItems:"center",justifyContent:"center",gap:"8px"}},children);
+}
+function CarIcon({color,size=24}){
+  return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:color||"currentColor",strokeWidth:"1.6"},h("path",{d:"M5 17H3v-4l2.5-5.5h13L21 13v4h-2"}),h("circle",{cx:7,cy:17,r:2}),h("circle",{cx:17,cy:17,r:2}),h("path",{d:"M9 17h6"}));
+}
+function BikeIcon({color,size=24}){
+  return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:color||"currentColor",strokeWidth:"1.6"},h("circle",{cx:5.5,cy:17.5,r:3.5}),h("circle",{cx:18.5,cy:17.5,r:3.5}),h("path",{d:"M15 6h-3l-2 5.5"}),h("path",{d:"M9 11.5L5.5 14"}),h("path",{d:"M15 6l3.5 5.5"}),h("path",{d:"M12 6V4h3"}));
+}
+function CamIcon({color,size=24}){
+  return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:color||"currentColor",strokeWidth:"1.7"},h("rect",{x:3,y:6,width:18,height:14,rx:2}),h("circle",{cx:12,cy:13,r:3.5}),h("path",{d:"M8 6l1-3h6l1 3"}));
+}
+function GalIcon({color,size=24}){
+  return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:color||"currentColor",strokeWidth:"1.7"},h("rect",{x:3,y:3,width:18,height:18,rx:2}),h("circle",{cx:8.5,cy:8.5,r:1.6}),h("polyline",{points:"21 15 16 10 5 21"}));
+}
+function CloudIcon({color,size=24,solid}){
+  return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:solid?(color||"currentColor"):"none",stroke:color||"currentColor",strokeWidth:"1.7"},h("path",{d:"M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"}));
+}
+function VehBanner({veh}){
+  const isBike=veh.vtype==="bike";
+  const bg=isBike?"linear-gradient(135deg,"+C.vio600+","+C.vio700+")":"linear-gradient(135deg,"+C.sky500+","+C.sky700+")";
+  return h("div",{style:{background:veh.photo?"none":bg,position:"relative",height:"80px",overflow:"hidden"}},
+    veh.photo&&h(Fragment,null,
+      h("img",{src:veh.photo,alt:"",style:{width:"100%",height:"100%",objectFit:"cover",position:"absolute",top:0,left:0}}),
+      h("div",{style:{position:"absolute",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,.45)"}})),
+    h("div",{style:{position:"relative",padding:"0 16px",height:"100%",display:"flex",alignItems:"center",gap:"12px"}},
+      veh.photo
+        ? h("img",{src:veh.photo,alt:"",style:{width:"46px",height:"46px",borderRadius:"12px",objectFit:"cover",border:"2px solid rgba(255,255,255,.4)",flexShrink:0}})
+        : h("div",{style:{width:"46px",height:"46px",borderRadius:"12px",background:"rgba(255,255,255,.22)",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}},
+            isBike?h(BikeIcon,{color:C.white,size:22}):h(CarIcon,{color:C.white,size:22})),
+      h("div",null,
+        h("p",{style:{margin:0,fontWeight:800,fontSize:"15px",color:C.white}},veh.maker+" "+veh.model+(veh.grade?" "+veh.grade:"")),
+        h("p",{style:{margin:0,fontSize:"11px",color:"rgba(255,255,255,.75)"}},[veh.plate,veh.color].filter(Boolean).join(" · ")||"—")
+      )
+    )
+  );
+}
+
+// ── Photo Picker Modal ────────────────────────────────────────────────────────
+function PhotoPickerModal({open,onClose,onSelect}){
+  const camRef=useRef(null);
+  const galRef=useRef(null);
+  const handle=e=>{
+    const f=e.target.files&&e.target.files[0];
+    if(f) compressPhoto(f,d=>{onSelect(d);onClose();});
+    e.target.value="";
+  };
+  if(!open) return null;
+  const optBtn={width:"100%",padding:"14px 16px",borderRadius:"14px",background:C.sky50,border:"1px solid "+C.sky100,fontSize:"15px",fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:"14px",marginBottom:"10px",color:C.sl800,textAlign:"left"};
+  return h("div",{onClick:e=>{if(e.target===e.currentTarget)onClose();},style:{position:"fixed",inset:0,background:"rgba(0,0,0,.5)",zIndex:1000,display:"flex",alignItems:"flex-end",justifyContent:"center",animation:"fadeIn .15s ease"}},
+    h("input",{type:"file",accept:"image/*",capture:"environment",ref:camRef,style:{display:"none"},onChange:handle}),
+    h("input",{type:"file",accept:"image/*",ref:galRef,style:{display:"none"},onChange:handle}),
+    h("div",{style:{background:C.white,borderRadius:"22px 22px 0 0",padding:"22px 16px calc(22px + env(safe-area-inset-bottom))",width:"100%",maxWidth:"520px",animation:"slideUp .25s ease",boxShadow:"0 -4px 20px rgba(0,0,0,.18)"}},
+      h("div",{style:{width:"40px",height:"4px",background:C.sl200,borderRadius:"2px",margin:"0 auto 18px"}}),
+      h("p",{style:{margin:"0 0 18px",fontSize:"16px",fontWeight:800,color:C.sl800,textAlign:"center"}},"写真を追加"),
+      h("button",{onClick:()=>camRef.current&&camRef.current.click(),style:optBtn},
+        h("div",{style:{width:"42px",height:"42px",borderRadius:"12px",background:C.sky500,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}},h(CamIcon,{color:C.white,size:22})),
+        h("div",{style:{flex:1}},h("p",{style:{margin:0,fontSize:"15px",fontWeight:700,color:C.sl800}},"カメラで撮影"),h("p",{style:{margin:"2px 0 0",fontSize:"12px",color:C.sl500}},"カメラを起動して撮影します"))
+      ),
+      h("button",{onClick:()=>galRef.current&&galRef.current.click(),style:optBtn},
+        h("div",{style:{width:"42px",height:"42px",borderRadius:"12px",background:C.vio600,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}},h(GalIcon,{color:C.white,size:22})),
+        h("div",{style:{flex:1}},h("p",{style:{margin:0,fontSize:"15px",fontWeight:700,color:C.sl800}},"ライブラリから選択"),h("p",{style:{margin:"2px 0 0",fontSize:"12px",color:C.sl500}},"端末内の写真から選びます"))
+      ),
+      h("button",{onClick:onClose,style:{width:"100%",padding:"13px",borderRadius:"12px",background:"transparent",border:"1.5px solid "+C.sl200,color:C.sl500,fontSize:"14px",fontWeight:700,cursor:"pointer",marginTop:"4px"}},"キャンセル")
+    )
+  );
+}
+
+// ── Sync Badge (header) ───────────────────────────────────────────────────────
+function SyncBadge({status,onClick}){
+  const cfg={
+    off:    {l:"未連携",  bg:"rgba(255,255,255,.15)",cl:"rgba(255,255,255,.85)"},
+    syncing:{l:"同期中",  bg:"rgba(255,255,255,.22)",cl:C.white},
+    synced: {l:"同期済",  bg:"rgba(16,185,129,.55)", cl:C.white},
+    error:  {l:"同期失敗",bg:"rgba(239,68,68,.55)",  cl:C.white},
+  };
+  const c=cfg[status]||cfg.off;
+  return h("button",{onClick,style:{border:"none",background:c.bg,cursor:"pointer",borderRadius:"20px",padding:"6px 12px",color:c.cl,fontSize:"11px",fontWeight:700,display:"flex",alignItems:"center",gap:"5px",backdropFilter:"blur(4px)"}},
+    status==="syncing"
+      ? h("span",{style:{width:"10px",height:"10px",border:"1.5px solid rgba(255,255,255,.4)",borderTopColor:C.white,borderRadius:"50%",display:"inline-block",animation:"spin .8s linear infinite"}})
+      : h(CloudIcon,{color:c.cl,size:13,solid:status==="synced"}),
+    c.l
+  );
+}
+
+// ── HOME VIEW ─────────────────────────────────────────────────────────────────
+function HomeView({vehicles,records,syncStatus,onSelectVeh,onAddVeh,onOpenSettings}){
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h("div",{style:{background:"linear-gradient(135deg,"+C.sky500+" 0%,"+C.sky700+" 100%)",padding:"22px 16px 26px",boxShadow:"0 3px 14px rgba(2,132,199,.35)"}},
+      h("div",{style:{display:"flex",alignItems:"center",gap:"10px",marginBottom:"6px"}},
+        h("p",{style:{flex:1,margin:0,fontSize:"21px",fontWeight:800,color:C.white,letterSpacing:"-.4px"}},"マイ車両"),
+        h(SyncBadge,{status:syncStatus,onClick:onOpenSettings})
+      ),
+      h("p",{style:{margin:0,fontSize:"13px",color:"rgba(255,255,255,.75)"}},vehicles.length+"台登録済み")
+    ),
+    h("div",{style:{padding:"16px"}},
+      vehicles.length===0
+        ? h("div",{style:{textAlign:"center",padding:"52px 20px",background:C.white,borderRadius:"20px",boxShadow:"0 1px 6px rgba(14,165,233,.09)"}},
+            h("div",{style:{width:"64px",height:"64px",borderRadius:"50%",background:"linear-gradient(135deg,"+C.sky100+","+C.sky200+")",margin:"0 auto 16px",display:"flex",alignItems:"center",justifyContent:"center"}},h(CarIcon,{color:C.sky500,size:30})),
+            h("p",{style:{fontSize:"16px",fontWeight:700,color:C.sl700,margin:"0 0 6px"}},"車両が登録されていません"),
+            h("p",{style:{fontSize:"13px",color:C.sl400,margin:"0 0 20px"}},"「車両を追加」から登録してください"),
+            h("button",{onClick:onAddVeh,style:{padding:"12px 28px",borderRadius:"12px",background:C.sky500,color:C.white,border:"none",fontSize:"14px",fontWeight:700,cursor:"pointer",boxShadow:"0 2px 10px rgba(14,165,233,.3)"}},"＋ 車両を追加")
+          )
+        : h(Fragment,null,
+            vehicles.map(v=>{
+              const vRecs=records.filter(r=>r.vehicleId===v.id);
+              const tot=vRecs.reduce((s,r)=>s+(parseInt(r.cost)||0),0);
+              const ageYr=v.firstReg?Math.floor((new Date()-new Date(v.firstReg+"-01"))/(365.25*86400000)):null;
+              const isBike=v.vtype==="bike";
+              const hdrBg=isBike?"linear-gradient(135deg,"+C.vio600+","+C.vio700+")":"linear-gradient(135deg,"+C.sky500+","+C.sky700+")";
+              return h("div",{key:v.id,onClick:()=>onSelectVeh(v),style:{background:C.white,borderRadius:"18px",marginBottom:"12px",overflow:"hidden",boxShadow:"0 2px 10px rgba(14,165,233,.10),0 0 0 1px rgba(14,165,233,.07)",cursor:"pointer",animation:"fadeIn .25s ease"}},
+                h("div",{style:{height:"120px",position:"relative",overflow:"hidden",background:v.photo?"none":hdrBg}},
+                  v.photo
+                    ? h("img",{src:v.photo,alt:"",style:{width:"100%",height:"100%",objectFit:"cover"}})
+                    : h("div",{style:{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",opacity:.25}},isBike?h(BikeIcon,{color:C.white,size:60}):h(CarIcon,{color:C.white,size:60})),
+                  h("div",{style:{position:"absolute",bottom:0,left:0,right:0,height:"50px",background:"linear-gradient(to top,rgba(0,0,0,.45),transparent)"}}),
+                  h("span",{style:{position:"absolute",top:"10px",left:"12px",fontSize:"11px",padding:"3px 9px",borderRadius:"20px",fontWeight:700,background:isBike?"rgba(109,40,217,.85)":"rgba(2,132,199,.85)",color:C.white}},isBike?"バイク":"クルマ")
+                ),
+                h("div",{style:{padding:"12px 14px"}},
+                  h("p",{style:{margin:"0 0 3px",fontWeight:800,fontSize:"16px",color:C.sl800}},v.maker+" "+v.model+(v.grade?" "+v.grade:"")),
+                  h("p",{style:{margin:"0 0 10px",fontSize:"12px",color:C.sl400}},[v.color,v.ctype,ageYr!==null?ageYr+"年目":null,v.plate].filter(Boolean).join(" · ")),
+                  h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"8px"}},
+                    [{l:"記録数",v:vRecs.length+"件"},{l:"総費用",v:"¥"+tot.toLocaleString()},{l:"次回予定",v:vRecs.filter(r=>r.nextDate).length+"件"}].map(({l,v:val})=>
+                      h("div",{key:l,style:{background:C.sky50,borderRadius:"10px",padding:"8px",textAlign:"center"}},
+                        h("p",{style:{margin:0,fontSize:"10px",color:C.sky600,fontWeight:700}},l),
+                        h("p",{style:{margin:"2px 0 0",fontSize:"14px",fontWeight:800,color:C.sky700}},val)
+                      )
+                    )
+                  )
+                )
+              );
+            }),
+            h("button",{onClick:onAddVeh,style:{width:"100%",padding:"14px",borderRadius:"14px",background:"transparent",border:"2px dashed "+C.sky300,color:C.sky600,fontSize:"14px",fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",gap:"8px",marginTop:"4px"}},
+              h("svg",{width:16,height:16,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"3"},h("line",{x1:12,y1:5,x2:12,y2:19}),h("line",{x1:5,y1:12,x2:19,y2:12})),"車両を追加")
+          )
+    )
+  );
+}
+
+// ── EDIT VEHICLE VIEW ─────────────────────────────────────────────────────────
+function EditVehicleView({initData,isEdit,onSave,onCancel,onDelete}){
+  const [vf,setVf]=useState(initData);
+  const [pickOpen,setPickOpen]=useState(false);
+  const isBike=vf.vtype==="bike";
+  const makers=isBike?BIKE_MAKERS:CAR_MAKERS;
+
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h(AppBar,{title:isEdit?"車両情報を編集":"車両を追加",back:true,onBack:onCancel}),
+    h(PhotoPickerModal,{open:pickOpen,onClose:()=>setPickOpen(false),onSelect:d=>setVf(p=>({...p,photo:d}))}),
+    h("div",{style:{padding:"16px"}},
+      h("div",{style:CARD},
+        h("p",{style:SH},"車両タイプ"),
+        h(Toggle,{opts:[
+          {k:"car", l:"クルマ", icon:h(CarIcon, {color:vf.vtype==="car"?C.white:C.sl500,size:16})},
+          {k:"bike",l:"バイク", icon:h(BikeIcon,{color:vf.vtype==="bike"?C.white:C.sl500,size:16})},
+        ],val:vf.vtype,set:v=>setVf(p=>({...p,vtype:v,maker:""}))})
+      ),
+      h("div",{style:CARD},
+        h("p",{style:SH},"愛車の写真"),
+        vf.photo
+          ? h("div",null,
+              h("div",{style:{position:"relative",borderRadius:"12px",overflow:"hidden",marginBottom:"10px"}},
+                h("img",{src:vf.photo,alt:"",style:{width:"100%",height:"180px",objectFit:"cover",display:"block"}}),
+                h("button",{onClick:()=>setVf(p=>({...p,photo:""})),style:{position:"absolute",top:"8px",right:"8px",width:"30px",height:"30px",borderRadius:"50%",background:"rgba(0,0,0,.6)",color:C.white,border:"none",cursor:"pointer",fontSize:"17px",lineHeight:"30px",textAlign:"center",padding:0}},"×")
+              ),
+              h("button",{onClick:()=>setPickOpen(true),style:{width:"100%",padding:"10px",borderRadius:"10px",background:C.sky50,border:"1px solid "+C.sky200,color:C.sky600,fontSize:"13px",fontWeight:700,cursor:"pointer"}},"写真を変更")
+            )
+          : h("div",{onClick:()=>setPickOpen(true),style:{height:"140px",borderRadius:"12px",border:"2px dashed "+C.sky300,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:"8px",cursor:"pointer",background:C.sky50,color:C.sky500}},
+              h(CamIcon,{color:C.sky500,size:30}),
+              h("p",{style:{margin:0,fontSize:"13px",fontWeight:700}},"写真を追加"),
+              h("p",{style:{margin:0,fontSize:"11px",color:C.sky400}},"カメラ・ライブラリから選択")
+            )
+      ),
+      h("div",{style:CARD},
+        h("p",{style:SH},"基本情報"),
+        h(F,{label:"メーカー",req:true},h(Sel,{value:vf.maker,onChange:e=>setVf(p=>({...p,maker:e.target.value}))},h("option",{value:""},"選択してください"),makers.map(m=>h("option",{key:m},m)))),
+        h(F,{label:"車種名",req:true},h("input",{style:INP,placeholder:isBike?"例: CB400SF, YZF-R25":"例: プリウス, シビック",value:vf.model,onChange:e=>setVf(p=>({...p,model:e.target.value}))})),
+        h(F,{label:"グレード・仕様"},h("input",{style:INP,placeholder:isBike?"例: VTEC Spec III":"例: Z、G、RS",value:vf.grade,onChange:e=>setVf(p=>({...p,grade:e.target.value}))})),
+        h(F,{label:"カラー",mb:0},h("input",{style:INP,placeholder:"例: パールホワイト",value:vf.color,onChange:e=>setVf(p=>({...p,color:e.target.value}))}))
+      ),
+      h("div",{style:CARD},
+        h("p",{style:SH},"登録・購入情報"),
+        h(F,{label:"初度登録年月"},h("input",{type:"month",style:INP,value:vf.firstReg,onChange:e=>setVf(p=>({...p,firstReg:e.target.value}))})),
+        h(F,{label:"購入年月"},h("input",{type:"month",style:INP,value:vf.purchase,onChange:e=>setVf(p=>({...p,purchase:e.target.value}))})),
+        h(F,{label:"購入区分"},h(Toggle,{opts:[{k:"新車",l:"新車"},{k:"中古車",l:"中古車"}],val:vf.ctype,set:v=>setVf(p=>({...p,ctype:v}))})),
+        h(F,{label:"ナンバー",mb:0},h("input",{style:INP,placeholder:"例: 品川 500 あ 1234",value:vf.plate,onChange:e=>setVf(p=>({...p,plate:e.target.value}))}))
+      ),
+      h(Btn,{onClick:()=>onSave(vf),disabled:!vf.maker||!vf.model},isEdit?"保存する":"登録する"),
+      isEdit&&h(Btn,{variant:"secondary",onClick:onCancel},"キャンセル"),
+      isEdit&&h(Btn,{variant:"danger",onClick:()=>{if(window.confirm("この車両と全記録を削除しますか？"))onDelete();}},"この車両を削除する"),
+      !isEdit&&h(Btn,{variant:"secondary",onClick:onCancel},"キャンセル")
+    )
+  );
+}
+
+// ── VEHICLE HOME VIEW ─────────────────────────────────────────────────────────
+function VehicleHomeView({veh,records,onBack,onEdit,onAddRec,onSelectRec}){
+  const [tab,setTab]=useState("M");
+  const isBike=veh.vtype==="bike";
+  const hdrBg=isBike?"linear-gradient(135deg,"+C.vio600+","+C.vio700+")":"linear-gradient(135deg,"+C.sky500+","+C.sky700+")";
+  const accentBg=isBike?C.vio600:C.sky500;
+  const vRecs=records.filter(r=>r.vehicleId===veh.id&&r.type===tab);
+  const allR=records.filter(r=>r.vehicleId===veh.id);
+  const tot=vRecs.reduce((s,r)=>s+(parseInt(r.cost)||0),0);
+  const allTot=allR.reduce((s,r)=>s+(parseInt(r.cost)||0),0);
+  const ageYr=veh.firstReg?Math.floor((new Date()-new Date(veh.firstReg+"-01"))/(365.25*86400000)):null;
+  const editBtn=h("button",{onClick:onEdit,style:{border:"none",background:"rgba(255,255,255,.18)",cursor:"pointer",borderRadius:"9px",padding:"8px",color:C.white,display:"flex"}},
+    h("svg",{width:17,height:17,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2"},h("path",{d:"M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"}),h("path",{d:"M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"})));
+
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h(AppBar,{title:"",back:true,onBack,right:editBtn}),
+    h("div",{style:{position:"relative",height:"210px",overflow:"hidden",marginTop:"-56px",paddingTop:"56px",background:veh.photo?"none":hdrBg}},
+      veh.photo
+        ? h(Fragment,null,
+            h("img",{src:veh.photo,alt:"",style:{width:"100%",height:"100%",objectFit:"cover",position:"absolute",top:0,left:0}}),
+            h("div",{style:{position:"absolute",top:0,left:0,right:0,bottom:0,background:"linear-gradient(to bottom,rgba(0,0,0,.25) 0%,rgba(0,0,0,.55) 100%)"}}))
+        : h("div",{style:{position:"absolute",top:0,left:0,right:0,bottom:0,display:"flex",alignItems:"center",justifyContent:"center",opacity:.2}},isBike?h(BikeIcon,{color:C.white,size:80}):h(CarIcon,{color:C.white,size:80})),
+      h("div",{style:{position:"absolute",bottom:"16px",left:"16px",right:"16px"}},
+        h("span",{style:{fontSize:"11px",padding:"3px 9px",borderRadius:"20px",fontWeight:700,background:isBike?"rgba(109,40,217,.8)":"rgba(2,132,199,.8)",color:C.white,display:"inline-block",marginBottom:"6px"}},isBike?"バイク":"クルマ"),
+        h("p",{style:{margin:"0 0 2px",fontWeight:800,fontSize:"21px",color:C.white,textShadow:"0 1px 5px rgba(0,0,0,.4)"}},veh.maker+" "+veh.model+(veh.grade?" "+veh.grade:"")),
+        h("p",{style:{margin:0,fontSize:"12px",color:"rgba(255,255,255,.82)",textShadow:"0 1px 3px rgba(0,0,0,.3)"}},[veh.color,veh.ctype,ageYr!==null?ageYr+"年目":null,veh.plate].filter(Boolean).join(" · "))
+      )
+    ),
+    h("div",{style:{background:C.white,margin:"0 16px",borderRadius:"0 0 14px 14px",boxShadow:"0 2px 10px rgba(14,165,233,.12)",marginBottom:"14px"}},
+      h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr"}},
+        [{l:"総記録数",v:allR.length+"件"},{l:"総費用",v:"¥"+allTot.toLocaleString()},{l:"次回予定",v:allR.filter(r=>r.nextDate).length+"件"}].map(({l,v},i)=>
+          h("div",{key:l,style:{padding:"11px 8px",textAlign:"center",borderRight:i<2?"1px solid "+C.sky100:"none"}},
+            h("p",{style:{margin:0,fontSize:"11px",color:C.sky600,fontWeight:700}},l),
+            h("p",{style:{margin:"2px 0 0",fontSize:"16px",fontWeight:800,color:C.sky700}},v)
+          )
+        )
+      )
+    ),
+    h("div",{style:{padding:"0 16px"}},
+      h(SegCtrl,{opts:[{k:"M",l:"整備・メンテ"},{k:"C",l:"カスタマイズ"}],val:tab,set:setTab}),
+      h("div",{style:{display:"flex",alignItems:"center",gap:"10px",marginTop:"10px"}},
+        h("span",{style:{flex:1,fontSize:"13px",color:C.sl500}},vRecs.length+"件"+(tot>0?" · 合計 ¥"+tot.toLocaleString():"")),
+        h("button",{onClick:()=>onAddRec(tab),style:{padding:"9px 16px",borderRadius:"10px",background:accentBg,color:C.white,border:"none",fontSize:"13px",fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:"6px",boxShadow:"0 2px 8px rgba(14,165,233,.3)",whiteSpace:"nowrap"}},
+          h("svg",{width:14,height:14,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"3"},h("line",{x1:12,y1:5,x2:12,y2:19}),h("line",{x1:5,y1:12,x2:19,y2:12})),"記録を追加")
+      )
+    ),
+    h("div",{style:{padding:"10px 16px 0"}},
+      vRecs.length===0
+        ? h("div",{style:{textAlign:"center",padding:"40px 20px",background:C.white,borderRadius:"16px",boxShadow:"0 1px 4px rgba(14,165,233,.08)"}},
+            h("p",{style:{fontSize:"15px",margin:"0 0 6px",color:C.sl700,fontWeight:700}},tab==="M"?"整備記録がありません":"カスタム記録がありません"),
+            h("p",{style:{fontSize:"13px",color:C.sl400,margin:0}},"「記録を追加」から追加してください"))
+        : vRecs.map(r=>
+            h("div",{key:r.id,onClick:()=>onSelectRec(r),style:{background:C.white,borderRadius:"14px",padding:"13px 14px",marginBottom:"8px",cursor:"pointer",boxShadow:"0 1px 4px rgba(14,165,233,.09)",border:"1px solid "+C.sky100,display:"flex",alignItems:"center",gap:"10px"}},
+              h("div",{style:{flex:1,minWidth:0}},
+                r.cat&&h("p",{style:{margin:"0 0 2px",fontSize:"11px",color:C.sky600,fontWeight:700}},r.cat),
+                h("p",{style:{margin:"0 0 5px",fontWeight:700,fontSize:"14px",color:C.sl800,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},r.title),
+                h("div",{style:{display:"flex",gap:"8px",flexWrap:"wrap",alignItems:"center"}},
+                  r.date&&h("span",{style:{fontSize:"12px",color:C.sl400}},fmtD(r.date)),
+                  r.mileage&&h("span",{style:{fontSize:"12px",color:C.sl400}},parseInt(r.mileage).toLocaleString()+" km"),
+                  r.cost&&h("span",{style:{fontSize:"12px",fontWeight:700,color:C.sky600}},"¥"+parseInt(r.cost).toLocaleString()),
+                  r.nextDate&&h("span",{style:{fontSize:"11px",padding:"2px 8px",borderRadius:"20px",background:C.sky100,color:C.sky700,fontWeight:700,display:"inline-flex",alignItems:"center",gap:"4px"}},
+                    h("svg",{width:10,height:10,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2.5"},h("rect",{x:3,y:4,width:18,height:18,rx:2}),h("line",{x1:3,y1:10,x2:21,y2:10})),"次回 "+fmtMY(r.nextDate)),
+                  r.photos&&r.photos.length>0&&h("span",{style:{fontSize:"11px",color:C.sky400,display:"flex",alignItems:"center",gap:"3px"}},
+                    h("svg",{width:11,height:11,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2"},h("rect",{x:3,y:3,width:18,height:18,rx:2}),h("circle",{cx:8.5,cy:8.5,r:1.5}),h("polyline",{points:"21 15 16 10 5 21"})),r.photos.length+"枚")
+                )
+              ),
+              h("svg",{width:15,height:15,viewBox:"0 0 24 24",fill:"none",stroke:C.sky300,strokeWidth:"2.5"},h("path",{d:"M9 18l6-6-6-6"}))
+            )
+          )
+    )
+  );
+}
+
+// ── ADD RECORD VIEW ───────────────────────────────────────────────────────────
+function AddRecView({veh,initTab,onSave,onCancel}){
+  const [rf,setRf]=useState({type:initTab||"M",cat:"",title:"",date:todayStr(),mileage:"",cost:"",shop:"",notes:"",nextDate:"",photos:[]});
+  const [pickOpen,setPickOpen]=useState(false);
+  const isBike=veh.vtype==="bike";
+  const MC=isBike?MC_BIKE:MC_CAR;
+  const cats=rf.type==="M"?MC:CC_LIST;
+
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h(AppBar,{title:"記録を追加",back:true,onBack:onCancel}),
+    h(VehBanner,{veh}),
+    h(PhotoPickerModal,{open:pickOpen,onClose:()=>setPickOpen(false),onSelect:d=>setRf(p=>({...p,photos:[...p.photos,d]}))}),
+    h("div",{style:{padding:"16px"}},
+      h("div",{style:CARD},
+        h("p",{style:SH},"基本情報"),
+        h(F,{label:"種別"},h(Toggle,{opts:[{k:"M",l:"整備・メンテ"},{k:"C",l:"カスタマイズ"}],val:rf.type,set:v=>setRf(p=>({...p,type:v,cat:""}))})),
+        h(F,{label:"カテゴリー"},h(Sel,{value:rf.cat,onChange:e=>setRf(p=>({...p,cat:e.target.value}))},h("option",{value:""},"選択してください"),cats.map(c=>h("option",{key:c},c)))),
+        h(F,{label:"タイトル",req:true,mb:0},h("input",{style:INP,placeholder:rf.type==="M"?"例: エンジンオイル交換（3万km）":"例: ドラレコ取り付け",value:rf.title,onChange:e=>setRf(p=>({...p,title:e.target.value}))}))
+      ),
+      h("div",{style:CARD},
+        h("p",{style:SH},"詳細情報"),
+        h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"12px"}},
+          h("div",null,h(Lbl,{t:"実施日"}),h("input",{type:"date",style:INP,value:rf.date,onChange:e=>setRf(p=>({...p,date:e.target.value}))})),
+          h("div",null,h(Lbl,{t:"走行距離"}),h(NumInput,{value:rf.mileage,onChange:v=>setRf(p=>({...p,mileage:v})),placeholder:"30,000",suffix:"km"})),
+          h("div",null,h(Lbl,{t:"費用"}),h(NumInput,{value:rf.cost,onChange:v=>setRf(p=>({...p,cost:v})),placeholder:"5,000",prefix:"¥"})),
+          h("div",null,h(Lbl,{t:"施工店"}),h("input",{style:INP,placeholder:isBike?"バイクショップ":"ディーラー",value:rf.shop,onChange:e=>setRf(p=>({...p,shop:e.target.value}))}))
+        )
+      ),
+      rf.type==="M"&&h("div",{style:CARD},
+        h("p",{style:SH},"次回整備予定"),
+        h(F,{label:"次回実施予定年月",mb:rf.nextDate?10:0},h("input",{type:"month",style:INP,value:rf.nextDate,onChange:e=>setRf(p=>({...p,nextDate:e.target.value}))})),
+        rf.nextDate&&h("div",{style:{padding:"10px 14px",background:C.sky50,borderRadius:"10px",border:"1px dashed "+C.sky300,display:"flex",alignItems:"center",gap:"10px"}},
+          h("svg",{width:16,height:16,viewBox:"0 0 24 24",fill:"none",stroke:C.sky600,strokeWidth:"2"},h("rect",{x:3,y:4,width:18,height:18,rx:2}),h("line",{x1:16,y1:2,x2:16,y2:6}),h("line",{x1:8,y1:2,x2:8,y2:6}),h("line",{x1:3,y1:10,x2:21,y2:10})),
+          h("p",{style:{margin:0,fontSize:"12px",color:C.sky700,lineHeight:1.6}},"保存後、",h("strong",null,fmtMY(rf.nextDate)+" 1日"),"の予定をGoogleカレンダーに追加できます")
+        )
+      ),
+      h("div",{style:CARD},
+        h("p",{style:SH},"メモ・写真"),
+        h(F,{label:"メモ・備考"},h("textarea",{style:{...INP,minHeight:"80px",resize:"vertical"},placeholder:"気になる点、次回の目安など...",value:rf.notes,onChange:e=>setRf(p=>({...p,notes:e.target.value}))})),
+        h(F,{label:"写真",mb:0},
+          h("div",{style:{display:"flex",gap:"8px",flexWrap:"wrap"}},
+            rf.photos.map((p,i)=>h("div",{key:i,style:{position:"relative",display:"inline-block"}},
+              h("img",{src:p,alt:"",style:{width:"76px",height:"76px",objectFit:"cover",borderRadius:"10px",border:"1.5px solid "+C.sky200,display:"block"}}),
+              h("button",{onClick:()=>setRf(f=>({...f,photos:f.photos.filter((_,j)=>j!==i)})),style:{position:"absolute",top:"-8px",right:"-8px",width:"22px",height:"22px",borderRadius:"50%",background:C.sl700,color:C.white,border:"none",cursor:"pointer",fontSize:"13px",lineHeight:"22px",textAlign:"center",padding:0}},"×")
+            )),
+            h("div",{onClick:()=>setPickOpen(true),style:{width:"76px",height:"76px",borderRadius:"10px",border:"2px dashed "+C.sky300,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:"4px",cursor:"pointer",background:C.sky50,color:C.sky500,flexShrink:0}},
+              h(CamIcon,{color:C.sky500,size:18}),
+              h("span",{style:{fontSize:"10px",fontWeight:700}},"追加")
+            )
+          )
+        )
+      ),
+      h(Btn,{onClick:()=>onSave(rf),disabled:!rf.title},"記録を保存する"),
+      h(Btn,{variant:"secondary",onClick:onCancel},"キャンセル")
+    )
+  );
+}
+
+// ── RECORD DETAIL VIEW ────────────────────────────────────────────────────────
+function buildCalURL(rec,veh){
+  const [y,m]=rec.nextDate.split("-");
+  const start=y+m+"01";
+  const nm=parseInt(m)===12?"01":String(parseInt(m)+1).padStart(2,"0");
+  const ny=parseInt(m)===12?String(parseInt(y)+1):y;
+  const end=ny+nm+"01";
+  const title="【整備予定】"+veh.maker+" "+veh.model+(veh.grade?" "+veh.grade:"")+" - "+(rec.cat||rec.title);
+  const details=["整備内容: "+rec.title,rec.cat?"カテゴリ: "+rec.cat:"","前回実施: "+fmtD(rec.date),rec.mileage?"前回走行距離: "+parseInt(rec.mileage).toLocaleString()+" km":"",rec.cost?"前回費用: ¥"+parseInt(rec.cost).toLocaleString():"",rec.shop?"施工店: "+rec.shop:"",rec.notes?"\nメモ: "+rec.notes:""].filter(Boolean).join("\n");
+  const p=new URLSearchParams({action:"TEMPLATE",text:title,dates:start+"/"+end,details});
+  return "https://calendar.google.com/calendar/render?"+p.toString();
+}
+function RecDetailView({rec,veh,onBack,onDelete}){
+  const isM=rec.type==="M";
+  const calURL=isM&&rec.nextDate?buildCalURL(rec,veh):null;
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h(AppBar,{title:"記録の詳細",back:true,onBack}),
+    h(VehBanner,{veh}),
+    h("div",{style:{padding:"16px"}},
+      rec.photos&&rec.photos.length>0&&h("div",{style:{display:"flex",gap:"8px",overflowX:"auto",marginBottom:"12px",paddingBottom:"4px"}},
+        rec.photos.map((p,i)=>h("img",{key:i,src:p,alt:"",style:{height:"180px",width:"auto",borderRadius:"12px",border:"1px solid "+C.sky200,flexShrink:0,objectFit:"cover"}}))
+      ),
+      h("div",{style:CARD},
+        h("div",{style:{display:"flex",alignItems:"center",gap:"8px",marginBottom:"12px"}},
+          h("span",{style:{fontSize:"11px",padding:"4px 10px",borderRadius:"20px",fontWeight:700,background:isM?C.sky100:C.em100,color:isM?C.sky700:C.em700}},isM?"整備・メンテ":"カスタマイズ"),
+          rec.cat&&h("span",{style:{fontSize:"12px",color:C.sl500}},rec.cat)
+        ),
+        h("p",{style:{fontSize:"19px",fontWeight:800,margin:"0 0 14px",color:C.sl800,lineHeight:1.3}},rec.title),
+        h("div",{style:{display:"grid",gap:"6px"}},
+          [{l:"実施日",v:fmtD(rec.date)||"—"},{l:"走行距離",v:rec.mileage?parseInt(rec.mileage).toLocaleString()+" km":"—"},{l:"費用",v:rec.cost?"¥"+parseInt(rec.cost).toLocaleString():"—",bold:true},{l:"施工店",v:rec.shop||"—"},...(isM&&rec.nextDate?[{l:"次回予定",v:fmtMY(rec.nextDate)+" 1日〜",accent:true}]:[])].map(({l,v,bold,accent})=>
+            h("div",{key:l,style:{display:"flex",alignItems:"center",padding:"9px 13px",background:C.sky50,borderRadius:"9px",borderLeft:accent?"3px solid "+C.sky400:"none",paddingLeft:accent?"10px":"13px"}},
+              h("span",{style:{width:"72px",fontSize:"12px",color:C.sky600,fontWeight:700,flexShrink:0}},l),
+              h("span",{style:{fontSize:"14px",color:accent?C.sky700:C.sl700,fontWeight:bold||accent?700:400}},v)
+            )
+          )
+        )
+      ),
+      rec.notes&&h("div",{style:CARD},
+        h("p",{style:{margin:"0 0 8px",fontSize:"12px",fontWeight:700,color:C.sky600,textTransform:"uppercase",letterSpacing:".6px"}},"メモ・備考"),
+        h("p",{style:{fontSize:"14px",lineHeight:1.8,margin:0,color:C.sl700,whiteSpace:"pre-wrap"}},rec.notes)
+      ),
+      calURL&&h("div",{style:{...CARD,border:"1.5px solid "+C.sky300,background:"linear-gradient(160deg,"+C.sky50+","+C.white+")"}},
+        h("div",{style:{display:"flex",alignItems:"center",gap:"12px",marginBottom:"14px"}},
+          h("div",{style:{width:"40px",height:"40px",borderRadius:"12px",background:"linear-gradient(135deg,"+C.sky500+","+C.sky700+")",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}},h("svg",{width:20,height:20,viewBox:"0 0 24 24",fill:"none",stroke:C.white,strokeWidth:"2"},h("rect",{x:3,y:4,width:18,height:18,rx:2}),h("line",{x1:16,y1:2,x2:16,y2:6}),h("line",{x1:8,y1:2,x2:8,y2:6}),h("line",{x1:3,y1:10,x2:21,y2:10}))),
+          h("div",null,h("p",{style:{margin:0,fontWeight:700,fontSize:"14px",color:C.sky700}},"次回整備をカレンダーに追加"),h("p",{style:{margin:"3px 0 0",fontSize:"13px",color:C.sky500}},fmtMY(rec.nextDate)+" 1日（終日）"))
+        ),
+        h("a",{href:calURL,target:"_blank",rel:"noopener noreferrer",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:"10px",width:"100%",padding:"13px",borderRadius:"12px",background:"linear-gradient(135deg,"+C.sky500+","+C.sky700+")",color:C.white,textDecoration:"none",fontSize:"15px",fontWeight:700,boxShadow:"0 3px 12px rgba(14,165,233,.35)",boxSizing:"border-box"}},
+          h("svg",{width:18,height:18,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2"},h("rect",{x:3,y:4,width:18,height:18,rx:2}),h("line",{x1:16,y1:2,x2:16,y2:6}),h("line",{x1:8,y1:2,x2:8,y2:6}),h("line",{x1:3,y1:10,x2:21,y2:10}),h("line",{x1:12,y1:14,x2:12,y2:18}),h("line",{x1:10,y1:16,x2:14,y2:16})),
+          "Googleカレンダーで開く",
+          h("svg",{width:13,height:13,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:"2.5"},h("path",{d:"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"}),h("polyline",{points:"15 3 21 3 21 9"}),h("line",{x1:10,y1:14,x2:21,y2:3}))
+        )
+      ),
+      h(Btn,{variant:"danger",onClick:()=>{if(window.confirm("この記録を削除しますか？"))onDelete();}},"この記録を削除する")
+    )
+  );
+}
+
+// ── SETTINGS / DRIVE SYNC VIEW ────────────────────────────────────────────────
+function SettingsView({onBack,syncStatus,driveEmail,lastSync,onSignIn,onSignOut,onSyncNow,onPullFromDrive,errMsg}){
+  const [cid,setCid]=useState(load(DRIVE_KEYS.clientId)||"");
+  const [showHelp,setShowHelp]=useState(!cid);
+  const isHttps = location.protocol==="https:" || location.hostname==="localhost" || location.hostname==="127.0.0.1";
+  const isFile  = location.protocol==="file:";
+
+  const saveCid=()=>{ saveLS(DRIVE_KEYS.clientId,cid.trim()); alert("Client IDを保存しました"); };
+
+  return h("div",{style:{fontFamily:"inherit",background:C.sky50,minHeight:"100vh",paddingBottom:"40px"}},
+    h(AppBar,{title:"Googleドライブ連携",back:true,onBack}),
+    h("div",{style:{padding:"16px"}},
+
+      // Status card
+      h("div",{style:{...CARD,background:syncStatus==="synced"?"linear-gradient(135deg,"+C.em50+","+C.white+")":syncStatus==="error"?"linear-gradient(135deg,"+C.red50+","+C.white+")":"linear-gradient(135deg,"+C.sky50+","+C.white+")",border:"1.5px solid "+(syncStatus==="synced"?C.em100:syncStatus==="error"?C.red400:C.sky200)}},
+        h("div",{style:{display:"flex",alignItems:"center",gap:"12px",marginBottom:driveEmail?"12px":0}},
+          h("div",{style:{width:"44px",height:"44px",borderRadius:"12px",background:syncStatus==="synced"?C.em500:syncStatus==="error"?C.red500:C.sky500,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}},h(CloudIcon,{color:C.white,size:22,solid:syncStatus==="synced"})),
+          h("div",{style:{flex:1,minWidth:0}},
+            h("p",{style:{margin:0,fontWeight:800,fontSize:"15px",color:C.sl800}},
+              syncStatus==="synced"?"同期済み":syncStatus==="syncing"?"同期中...":syncStatus==="error"?"同期エラー":"未連携"),
+            h("p",{style:{margin:"3px 0 0",fontSize:"12px",color:C.sl500}},
+              driveEmail?driveEmail:"Googleアカウントに連携してください")
+          )
+        ),
+        driveEmail&&h("div",{style:{padding:"10px 12px",background:"rgba(255,255,255,.7)",borderRadius:"10px",fontSize:"12px",color:C.sl600,display:"flex",justifyContent:"space-between",alignItems:"center"}},
+          h("span",null,"最終同期"),
+          h("strong",{style:{color:C.sl700}},lastSync?fmtTime(lastSync):"—")
+        )
+      ),
+
+      errMsg&&h("div",{style:{...CARD,background:C.red50,border:"1px solid "+C.red400}},
+        h("p",{style:{margin:0,fontSize:"13px",color:C.red600,fontWeight:600,lineHeight:1.6}},"⚠️ "+errMsg)
+      ),
+
+      // Environment warning
+      isFile&&h("div",{style:{...CARD,background:C.am50,border:"1px solid #fcd34d"}},
+        h("p",{style:{margin:"0 0 8px",fontSize:"13px",fontWeight:700,color:C.am700}},"⚠️ ファイル直接実行では使用できません"),
+        h("p",{style:{margin:0,fontSize:"12px",color:C.am700,lineHeight:1.7}},
+          "Googleドライブ連携には、HTTPSサーバーまたは localhost 経由でアクセスする必要があります。",
+          h("br"),"GitHub Pages・Netlifyなどでホストするか、",h("br"),"ローカルで ",h("code",{style:{background:"#fef3c7",padding:"1px 5px",borderRadius:"3px"}},"python -m http.server")," を実行してください。")
+      ),
+
+      // Client ID
+      h("div",{style:CARD},
+        h("p",{style:SH},"Google Cloud Client ID"),
+        h(F,{label:"Client ID",mb:10},
+          h("input",{style:INP,placeholder:"xxxxxxxx.apps.googleusercontent.com",value:cid,onChange:e=>setCid(e.target.value)})
+        ),
+        h("button",{onClick:saveCid,disabled:!cid.trim(),style:{width:"100%",padding:"10px",borderRadius:"10px",background:cid.trim()?C.sky500:C.sl200,color:cid.trim()?C.white:C.sl400,border:"none",fontSize:"13px",fontWeight:700,cursor:cid.trim()?"pointer":"default"}},"Client IDを保存"),
+        h("button",{onClick:()=>setShowHelp(!showHelp),style:{width:"100%",marginTop:"8px",padding:"8px",border:"none",background:"transparent",color:C.sky600,fontSize:"12px",fontWeight:600,cursor:"pointer"}},showHelp?"▲ 設定方法を閉じる":"▼ Client IDの取得方法を見る"),
+        showHelp&&h("div",{style:{marginTop:"10px",padding:"14px",background:C.sky50,borderRadius:"10px",fontSize:"12px",lineHeight:1.8,color:C.sl700}},
+          h("p",{style:{margin:"0 0 8px",fontWeight:700,color:C.sky700}},"取得手順:"),
+          h("ol",{style:{margin:0,paddingLeft:"20px"}},
+            h("li",null,h("a",{href:"https://console.cloud.google.com/",target:"_blank",rel:"noopener",style:{color:C.sky600,textDecoration:"underline"}},"Google Cloud Console")," にアクセス"),
+            h("li",null,"プロジェクトを新規作成"),
+            h("li",null,"「APIとサービス」→「ライブラリ」で",h("strong",null,"「Google Drive API」"),"を有効化"),
+            h("li",null,"「OAuth同意画面」を設定（外部、テストユーザーに自分のメール追加）"),
+            h("li",null,"「認証情報」→「OAuth 2.0 クライアントID」を作成（種類: ウェブアプリケーション）"),
+            h("li",null,"「承認済みのJavaScript生成元」に",h("code",{style:{background:C.white,padding:"1px 5px",borderRadius:"3px",fontSize:"11px"}},location.origin),"を追加"),
+            h("li",null,"作成されたClient IDを上記欄に貼り付け"),
+          )
+        )
+      ),
+
+      // Actions
+      h("div",{style:CARD},
+        h("p",{style:SH},"操作"),
+        !driveEmail
+          ? h(Btn,{onClick:onSignIn,disabled:!cid.trim()||isFile,variant:"google",mb:0},
+              h("svg",{width:18,height:18,viewBox:"0 0 24 24"},
+                h("path",{fill:"#4285F4",d:"M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"}),
+                h("path",{fill:"#34A853",d:"M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"}),
+                h("path",{fill:"#FBBC05",d:"M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"}),
+                h("path",{fill:"#EA4335",d:"M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"})
+              ),
+              "Googleアカウントで連携"
+            )
+          : h(Fragment,null,
+              h(Btn,{onClick:onSyncNow,disabled:syncStatus==="syncing"},syncStatus==="syncing"?"同期中...":"今すぐ同期する"),
+              h(Btn,{variant:"secondary",onClick:onPullFromDrive,disabled:syncStatus==="syncing"},"Driveからデータを復元する"),
+              h(Btn,{variant:"danger",onClick:onSignOut,mb:0},"ログアウト")
+            )
+      ),
+
+      // Info
+      h("div",{style:{...CARD,background:C.sky50,boxShadow:"none",border:"1px solid "+C.sky100}},
+        h("p",{style:{margin:"0 0 8px",fontSize:"12px",fontWeight:700,color:C.sky700}},"📝 データの保存について"),
+        h("p",{style:{margin:0,fontSize:"12px",color:C.sl600,lineHeight:1.7}},
+          "・全データはブラウザ内（localStorage）に常時保存されます",h("br"),
+          "・Driveに連携すると、変更時に自動でバックアップされます",h("br"),
+          "・別のブラウザ・端末から復元することができます",h("br"),
+          "・Driveの保存先は ",h("code",{style:{background:C.white,padding:"1px 5px",borderRadius:"3px",fontSize:"11px"}},"appDataFolder")," （アプリ専用領域）です")
+      )
+    )
+  );
+}
+
+// ── Root App ──────────────────────────────────────────────────────────────────
+const EMPTY_VF = {vtype:"car",maker:"",model:"",grade:"",firstReg:"",purchase:"",ctype:"新車",color:"",plate:"",photo:""};
+
+function App(){
+  const [view,setView]=useState("loading");
+  const [vehicles,setVehs]=useState([]);
+  const [records,setRecs]=useState([]);
+  const [selVeh,setSelVeh]=useState(null);
+  const [selRec,setSelRec]=useState(null);
+  const [editVeh,setEditVeh]=useState(null);
+  const [initRFTab,setInitRFTab]=useState("M");
+
+  // Drive sync state
+  const [syncStatus,setSyncStatus]=useState("off");
+  const [driveEmail,setDriveEmail]=useState(null);
+  const [lastSync,setLastSync]=useState(null);
+  const [errMsg,setErrMsg]=useState("");
+
+  const syncTimerRef=useRef(null);
+  const lastDataRef=useRef(null);
+
+  // Load data from localStorage on mount
+  useEffect(()=>{
+    setVehs(load("maint_vehicles")||[]);
+    setRecs(load("maint_records")||[]);
+    const t=getStoredToken();
+    if(t){ setDriveEmail(t.email||"連携中"); setSyncStatus("synced"); }
+    setLastSync(parseInt(localStorage.getItem(DRIVE_KEYS.lastSync)||"0")||null);
+    setView("home");
+  },[]);
+
+  // Persist to localStorage AND trigger Drive sync
+  const persistAll = useCallback((vs,rs)=>{
+    saveLS("maint_vehicles",vs);
+    saveLS("maint_records",rs);
+    const t=getStoredToken();
+    if(!t) return;
+    lastDataRef.current={vehicles:vs,records:rs,lastModified:Date.now()};
+    setSyncStatus("syncing");
+    if(syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    syncTimerRef.current=setTimeout(async()=>{
+      try{
+        const data=lastDataRef.current;
+        let fileId=localStorage.getItem(DRIVE_KEYS.fileId);
+        if(!fileId){
+          const f=await driveFindFile(t.access_token);
+          fileId=f?f.id:null;
+        }
+        const result=await driveUpload(t.access_token,fileId,data);
+        if(!fileId&&result.id) localStorage.setItem(DRIVE_KEYS.fileId,result.id);
+        const now=Date.now();
+        localStorage.setItem(DRIVE_KEYS.lastSync,String(now));
+        setLastSync(now);
+        setSyncStatus("synced");
+        setErrMsg("");
+      }catch(e){
+        console.error("Sync error:",e);
+        setSyncStatus("error");
+        if(e.message&&e.message.includes("401")){
+          // Token expired
+          localStorage.removeItem(DRIVE_KEYS.token);
+          setDriveEmail(null);
+          setErrMsg("認証が切れました。再度ログインしてください。");
+        }else{
+          setErrMsg("同期に失敗: "+(e.message||"不明なエラー"));
+        }
+      }
+    },1500);
+  },[]);
+
+  const saveVehs=v=>{setVehs(v);persistAll(v,records);};
+  const saveRecs=r=>{setRecs(r);persistAll(vehicles,r);};
+
+  // Drive sign-in
+  const handleSignIn=async()=>{
+    setErrMsg("");
+    const cid=load(DRIVE_KEYS.clientId);
+    if(!cid){ setErrMsg("先にClient IDを設定してください"); return; }
+    try{
+      const resp=await driveRequestToken(cid);
+      const expiresAt=Date.now()+((resp.expires_in||3600)-60)*1000;
+      const email=await driveGetEmail(resp.access_token);
+      const tokenObj={access_token:resp.access_token,expires_at:expiresAt,email};
+      saveLS(DRIVE_KEYS.token,tokenObj);
+      setDriveEmail(email||"連携中");
+      setSyncStatus("syncing");
+      // Initial sync: check for existing Drive data
+      try{
+        const file=await driveFindFile(resp.access_token);
+        if(file){
+          localStorage.setItem(DRIVE_KEYS.fileId,file.id);
+          // If local is empty, pull from Drive
+          if(vehicles.length===0&&records.length===0){
+            const d=await driveDownload(resp.access_token,file.id);
+            if(d.vehicles){setVehs(d.vehicles);saveLS("maint_vehicles",d.vehicles);}
+            if(d.records){setRecs(d.records);saveLS("maint_records",d.records);}
+          }else{
+            // Merge: just upload local (last-write-wins)
+            await driveUpload(resp.access_token,file.id,{vehicles,records,lastModified:Date.now()});
+          }
+        }else{
+          // No Drive file: create one with local data
+          const result=await driveUpload(resp.access_token,null,{vehicles,records,lastModified:Date.now()});
+          if(result.id) localStorage.setItem(DRIVE_KEYS.fileId,result.id);
+        }
+        const now=Date.now();
+        localStorage.setItem(DRIVE_KEYS.lastSync,String(now));
+        setLastSync(now);
+        setSyncStatus("synced");
+      }catch(e){
+        console.error(e);
+        setSyncStatus("error");
+        setErrMsg("初期同期に失敗: "+(e.message||"不明なエラー"));
+      }
+    }catch(e){
+      console.error(e);
+      setErrMsg("ログイン失敗: "+(e.message||"不明なエラー"));
+      setSyncStatus("off");
+    }
+  };
+  const handleSignOut=()=>{
+    if(!window.confirm("ログアウトしますか？\n（ローカルデータは残ります）")) return;
+    localStorage.removeItem(DRIVE_KEYS.token);
+    localStorage.removeItem(DRIVE_KEYS.fileId);
+    setDriveEmail(null);
+    setSyncStatus("off");
+    setLastSync(null);
+    setErrMsg("");
+  };
+  const handleSyncNow=()=>{ persistAll(vehicles,records); };
+  const handlePullFromDrive=async()=>{
+    const t=getStoredToken();
+    if(!t) return;
+    if(!window.confirm("Driveのデータでローカルを上書きします。よろしいですか？")) return;
+    setSyncStatus("syncing");
+    try{
+      let fileId=localStorage.getItem(DRIVE_KEYS.fileId);
+      if(!fileId){
+        const f=await driveFindFile(t.access_token);
+        fileId=f?f.id:null;
+        if(fileId) localStorage.setItem(DRIVE_KEYS.fileId,fileId);
+      }
+      if(!fileId){ setErrMsg("Driveにバックアップが見つかりません"); setSyncStatus("error"); return; }
+      const d=await driveDownload(t.access_token,fileId);
+      const newVehs=d.vehicles||[];
+      const newRecs=d.records||[];
+      setVehs(newVehs); saveLS("maint_vehicles",newVehs);
+      setRecs(newRecs); saveLS("maint_records",newRecs);
+      const now=Date.now();
+      localStorage.setItem(DRIVE_KEYS.lastSync,String(now));
+      setLastSync(now);
+      setSyncStatus("synced");
+      setErrMsg("");
+      alert("Driveからデータを復元しました");
+    }catch(e){
+      console.error(e);
+      setSyncStatus("error");
+      setErrMsg("復元失敗: "+(e.message||"不明なエラー"));
+    }
+  };
+
+  // Render views
+  if(view==="loading") return h("div",{style:{display:"flex",alignItems:"center",justifyContent:"center",minHeight:"100vh",background:C.sky50}},h("p",{style:{color:C.sl400}},"読み込み中..."));
+
+  if(view==="settings") return h(SettingsView,{
+    onBack:()=>setView("home"),
+    syncStatus,driveEmail,lastSync,errMsg,
+    onSignIn:handleSignIn,onSignOut:handleSignOut,
+    onSyncNow:handleSyncNow,onPullFromDrive:handlePullFromDrive,
+  });
+
+  if(view==="home") return h(HomeView,{
+    vehicles,records,syncStatus,
+    onSelectVeh:v=>{setSelVeh(v);setView("vehicleHome");},
+    onAddVeh:()=>{setEditVeh(null);setView("editVehicle");},
+    onOpenSettings:()=>setView("settings"),
+  });
+
+  if(view==="editVehicle") return h(EditVehicleView,{
+    initData:editVeh?{...editVeh}:{...EMPTY_VF},
+    isEdit:!!editVeh,
+    onSave:vf=>{
+      if(editVeh){
+        const upd=vehicles.map(v=>v.id===editVeh.id?{...v,...vf}:v);
+        saveVehs(upd);
+        setSelVeh({...editVeh,...vf});
+        setView("vehicleHome");
+      }else{
+        const nv={...vf,id:uid()};
+        saveVehs([...vehicles,nv]);
+        setView("home");
+      }
+    },
+    onCancel:()=>setView(editVeh?"vehicleHome":"home"),
+    onDelete:()=>{
+      const upV=vehicles.filter(v=>v.id!==editVeh.id);
+      const upR=records.filter(r=>r.vehicleId!==editVeh.id);
+      setVehs(upV);setRecs(upR);
+      persistAll(upV,upR);
+      setSelVeh(null);setEditVeh(null);setView("home");
+    },
+  });
+
+  if(view==="vehicleHome"&&selVeh){
+    const veh=vehicles.find(v=>v.id===selVeh.id)||selVeh;
+    return h(VehicleHomeView,{
+      veh,records,
+      onBack:()=>{setSelVeh(null);setView("home");},
+      onEdit:()=>{setEditVeh(veh);setView("editVehicle");},
+      onAddRec:tab=>{setInitRFTab(tab);setView("addRec");},
+      onSelectRec:r=>{setSelRec(r);setView("recDetail");},
+    });
+  }
+
+  if(view==="addRec"&&selVeh){
+    const veh=vehicles.find(v=>v.id===selVeh.id)||selVeh;
+    return h(AddRecView,{
+      veh,initTab:initRFTab,
+      onSave:rf=>{
+        const rec={...rf,id:uid(),vehicleId:veh.id};
+        saveRecs([rec,...records]);
+        setView("vehicleHome");
+      },
+      onCancel:()=>setView("vehicleHome"),
+    });
+  }
+
+  if(view==="recDetail"&&selRec&&selVeh){
+    const veh=vehicles.find(v=>v.id===selVeh.id)||selVeh;
+    return h(RecDetailView,{
+      rec:selRec,veh,
+      onBack:()=>{setSelRec(null);setView("vehicleHome");},
+      onDelete:()=>{
+        saveRecs(records.filter(r=>r.id!==selRec.id));
+        setSelRec(null);setView("vehicleHome");
+      },
+    });
+  }
+
+  return null;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(h(App,null));
+</script>
+</body>
+</html>
